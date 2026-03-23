@@ -1,0 +1,182 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# ── Configuration ────────────────────────────────────────────────────
+LM_STUDIO_URL="${LM_STUDIO_URL:-http://localhost:1234}"
+LM_STUDIO_MODEL="${LM_STUDIO_MODEL:-qwen3.5-9b-uncensored-hauhaucs-aggressive}"
+# Max characters per chunk sent to the model. Adjust based on your
+# model's context window.  ~12 000 chars ≈ ~3 000 tokens leaves room
+# for the prompt and answer.  For models with larger context you can
+# raise this via the environment variable.
+CHUNK_CHARS="${CHUNK_CHARS:-12000}"
+
+# ── Usage / help ─────────────────────────────────────────────────────
+usage() {
+  cat <<'EOF'
+Usage: get-info <file> --prompt "your question"
+
+Query a local LM Studio model about the contents of a text file.
+
+Arguments:
+  <file>              Path to a text file (supports files from 2 KB to 2 MB+)
+  --prompt, -p        The question to ask about the file
+
+Environment variables (optional):
+  LM_STUDIO_URL       Base URL for LM Studio  (default: http://localhost:1234)
+  LM_STUDIO_MODEL     Model identifier         (default: qwen3.5-9b-uncensored-hauhaucs-aggressive)
+  CHUNK_CHARS         Max characters per chunk  (default: 12000)
+
+Examples:
+  get-info ./somestory.txt --prompt "What is the name of the author?"
+  get-info ./report.txt -p "Summarise the key findings"
+  CHUNK_CHARS=30000 get-info ./large.txt -p "List all characters mentioned"
+EOF
+  exit 1
+}
+
+# ── Argument parsing ─────────────────────────────────────────────────
+FILE=""
+PROMPT=""
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prompt|-p)
+      [[ -z "${2:-}" ]] && { echo "Error: --prompt requires a value" >&2; exit 1; }
+      PROMPT="$2"; shift 2 ;;
+    --help|-h)
+      usage ;;
+    -*)
+      echo "Error: unknown option $1" >&2; usage ;;
+    *)
+      [[ -n "$FILE" ]] && { echo "Error: unexpected argument '$1'" >&2; usage; }
+      FILE="$1"; shift ;;
+  esac
+done
+
+[[ -z "$FILE"   ]] && { echo "Error: no file specified"   >&2; usage; }
+[[ -z "$PROMPT" ]] && { echo "Error: no --prompt given"   >&2; usage; }
+[[ ! -f "$FILE" ]] && { echo "Error: file not found: $FILE" >&2; exit 1; }
+
+# ── Dependency check ─────────────────────────────────────────────────
+for cmd in curl jq; do
+  command -v "$cmd" >/dev/null 2>&1 || {
+    echo "Error: '$cmd' is required but not installed." >&2; exit 1
+  }
+done
+
+# ── Helper: call LM Studio ──────────────────────────────────────────
+call_lm_studio() {
+  local system_prompt="$1"
+  local user_input="$2"
+
+  # Build JSON payload safely with jq to handle special characters
+  local payload
+  payload=$(jq -n \
+    --arg model  "$LM_STUDIO_MODEL" \
+    --arg system "$system_prompt" \
+    --arg input  "$user_input" \
+    '{model: $model, system_prompt: $system, input: $input}')
+
+  local response
+  response=$(curl -s --max-time 300 \
+    "${LM_STUDIO_URL}/api/v1/chat" \
+    -H "Content-Type: application/json" \
+    -d "$payload") || {
+      echo "Error: failed to reach LM Studio at ${LM_STUDIO_URL}" >&2
+      exit 1
+    }
+
+  # Try to extract the answer from common response shapes
+  local answer
+  answer=$(echo "$response" | jq -r '
+    if .choices then
+      .choices[0].message.content // .choices[0].text // ""
+    elif .response then
+      .response
+    elif .output then
+      .output
+    elif .content then
+      .content
+    else
+      tostring
+    end
+  ' 2>/dev/null) || answer="$response"
+
+  printf '%s' "$answer"
+}
+
+# ── Read file ────────────────────────────────────────────────────────
+FILE_CONTENT=$(cat "$FILE")
+FILE_LEN=${#FILE_CONTENT}
+
+# ── Small-file path (fits in one chunk) ──────────────────────────────
+if [[ "$FILE_LEN" -le "$CHUNK_CHARS" ]]; then
+  SYSTEM="You are a helpful assistant. The user will provide the contents of a text file followed by a question. Answer the question using ONLY the information in the provided text. Be concise and direct."
+
+  USER_INPUT="--- FILE CONTENTS ---
+${FILE_CONTENT}
+--- END FILE ---
+
+Question: ${PROMPT}"
+
+  call_lm_studio "$SYSTEM" "$USER_INPUT"
+  echo  # trailing newline
+  exit 0
+fi
+
+# ── Large-file path (chunked map-reduce) ─────────────────────────────
+echo "File is large (${FILE_LEN} chars). Processing in chunks..." >&2
+
+# Split content into chunks
+chunks=()
+offset=0
+while [[ "$offset" -lt "$FILE_LEN" ]]; do
+  chunks+=("${FILE_CONTENT:$offset:$CHUNK_CHARS}")
+  offset=$((offset + CHUNK_CHARS))
+done
+
+TOTAL_CHUNKS=${#chunks[@]}
+echo "Split into ${TOTAL_CHUNKS} chunks of ~${CHUNK_CHARS} chars each." >&2
+
+# ── Map phase: extract relevant info from each chunk ─────────────────
+PARTIAL_ANSWERS=""
+CHUNK_NUM=0
+
+for chunk in "${chunks[@]}"; do
+  CHUNK_NUM=$((CHUNK_NUM + 1))
+  echo "  Processing chunk ${CHUNK_NUM}/${TOTAL_CHUNKS}..." >&2
+
+  SYSTEM="You are a helpful assistant performing information extraction. You will receive a portion of a larger text file (chunk ${CHUNK_NUM} of ${TOTAL_CHUNKS}). Extract ONLY the information relevant to answering this question: \"${PROMPT}\"
+
+If this chunk contains relevant information, state it clearly and concisely.
+If this chunk contains NO relevant information, respond with exactly: NO_RELEVANT_INFO"
+
+  USER_INPUT="--- CHUNK ${CHUNK_NUM} of ${TOTAL_CHUNKS} ---
+${chunk}
+--- END CHUNK ---"
+
+  answer=$(call_lm_studio "$SYSTEM" "$USER_INPUT")
+
+  if [[ "$answer" != "NO_RELEVANT_INFO" ]]; then
+    PARTIAL_ANSWERS="${PARTIAL_ANSWERS}
+[From chunk ${CHUNK_NUM}]: ${answer}"
+  fi
+done
+
+# ── Reduce phase: synthesise final answer ────────────────────────────
+if [[ -z "$PARTIAL_ANSWERS" ]]; then
+  echo "No relevant information found in the file for your question."
+  exit 0
+fi
+
+echo "  Synthesising final answer..." >&2
+
+SYSTEM="You are a helpful assistant. You previously extracted information from different parts of a large text file. Now combine these partial findings into a single, concise, direct answer to the user's question. Do not mention chunks or extraction — just answer naturally."
+
+USER_INPUT="Question: ${PROMPT}
+
+Extracted information:
+${PARTIAL_ANSWERS}"
+
+call_lm_studio "$SYSTEM" "$USER_INPUT"
+echo  # trailing newline
